@@ -1,0 +1,81 @@
+name: DeployStackr Plugin Example
+
+dependencies:
+  - message: "go (1.24+) is required to build DeployStackr and compile dist/repo-inspector.wasm"
+    when:
+      - commandMissing: go
+
+warnings:
+  - message: "gh CLI not found - set GITHUB_TOKEN in .env to avoid GitHub API rate limits on real repos"
+    service: deploystackr
+    when:
+      - commandMissing: gh
+      - envUnset: GITHUB_TOKEN
+
+services:
+  - name: seed-gitops
+    cwd: .
+    command: sh
+    args: ["./dev/seed-gitops.sh"]
+    oneShot: true
+    note: "Seeds safe local GitOps target repo (.dev-tmp/gitops)"
+
+  - name: build-plugin
+    cwd: .
+    command: make
+    args: ["build"]
+    oneShot: true
+    note: "Compiles dist/repo-inspector.wasm (Go wasip1)"
+
+  - name: build-deploystackr
+    cwd: ../deploystackr
+    command: sh
+    args:
+      - "-c"
+      - "[ -f web/dist/index.html ] || npm --prefix web run build && CGO_ENABLED=0 go build -o ../deploystackr-plugin-example/.dev-tmp/deploystackr ./cmd/server"
+    oneShot: true
+    note: "Builds local DeployStackr binary from ../deploystackr"
+
+  - name: validate-plugin
+    cwd: .
+    command: ./.dev-tmp/deploystackr
+    args: ["-validate-plugin", "./dist/repo-inspector.wasm"]
+    oneShot: true
+    dependsOn:
+      - build-plugin
+      - build-deploystackr
+    note: "Validates Wasm manifest in zero-capability wazero sandbox"
+
+  - name: deploystackr
+    cwd: .
+    command: sh
+    args:
+      - "-c"
+      - 'GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" exec ./.dev-tmp/deploystackr -config ./dev/config.yaml -plugins-dir ./dist -scratch ./.dev-tmp/scratch -port 8080'
+    envFile: .env
+    env:
+      AUTH_DEV_MODE: "true"
+    dependsOn:
+      - seed-gitops
+      - validate-plugin
+    liveness:
+      type: http
+      url: http://localhost:8080/healthz
+    note: "http://localhost:8080"
+
+shortcuts:
+  - key: r
+    label: rebuild plugin & restart deploystackr
+    command: sh -c "make build && ./.dev-tmp/deploystackr -validate-plugin ./dist/repo-inspector.wasm && npx vibestackr restart deploystackr"
+
+  - key: v
+    label: validate plugin manifest
+    command: ./.dev-tmp/deploystackr -validate-plugin ./dist/repo-inspector.wasm
+
+  - key: t
+    label: run plugin unit tests
+    command: CGO_ENABLED=0 go test -v ./...
+
+  - key: p
+    label: inspect loaded /api/plugins
+    command: sh -c "curl -s http://localhost:8080/api/plugins | python3 -m json.tool"

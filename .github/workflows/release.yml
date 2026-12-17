@@ -1,0 +1,35 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Run tests
+        run: CGO_ENABLED=0 go test -v ./...
+
+      - name: Build Wasm plugin
+        run: |
+          mkdir -p dist
+          GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o dist/repo-inspector.wasm .
+          (cd dist && sha256sum repo-inspector.wasm > checksums.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/repo-inspector.wasm
+            dist/checksums.txt

@@ -1,0 +1,6 @@
+dist/
+.dev-tmp/
+node_modules/
+.env
+.vibestackr-logs/
+*.wasm

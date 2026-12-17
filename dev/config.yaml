@@ -1,0 +1,85 @@
+version: "1"
+
+gitops:
+  repo: "./.dev-tmp/gitops"
+  branch: "main"
+
+auth:
+  provider: "dev"
+  dev_mode: true
+
+plugins:
+  dir: "./dist"
+  defaults:
+    max_memory_mb: 64
+    timeout_seconds: 30
+    max_concurrency: 2
+  installed:
+    repo-inspector:
+      enabled: true
+      capabilities:
+        git_read:
+          repos: ["context", "gitops"]
+          max_file_bytes: 1048576
+        mcp_tools: true
+
+environment_priority:
+  - production
+  - staging
+
+services:
+  deploystackr:
+    display_name: "DeployStackr"
+    icon: "rocket"
+    source:
+      type: "github_releases"
+      repository: "eliotstocker/deploystackr"
+      filter: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    context:
+      repo: "eliotstocker/deploystackr"
+      changelog_strategy: "git_diff"
+    environments:
+      staging:
+        branch: "main"
+        target:
+          file: "apps/staging/deploystackr/values.yaml"
+          path: "$.image.tag"
+        write_strategy:
+          mode: "direct"
+          commit_message: "chore(staging): promote deploystackr to {{ .TargetVersion }}"
+      production:
+        branch: "main"
+        target:
+          file: "apps/production/deploystackr/values.yaml"
+          path: "$.image.tag"
+        write_strategy:
+          mode: "direct"
+          commit_message: "chore(production): promote deploystackr to {{ .TargetVersion }}"
+
+  vibestackr:
+    display_name: "VibeStackR"
+    icon: "terminal"
+    source:
+      type: "github_releases"
+      repository: "eliotstocker/VibeStackR"
+      filter: "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    context:
+      repo: "eliotstocker/VibeStackR"
+      changelog_strategy: "git_diff"
+    environments:
+      staging:
+        branch: "main"
+        target:
+          file: "apps/staging/vibestackr/values.yaml"
+          path: "$.image.tag"
+        write_strategy:
+          mode: "direct"
+          commit_message: "chore(staging): promote vibestackr to {{ .TargetVersion }}"
+      production:
+        branch: "main"
+        target:
+          file: "apps/production/vibestackr/values.yaml"
+          path: "$.image.tag"
+        write_strategy:
+          mode: "direct"
+          commit_message: "chore(production): promote vibestackr to {{ .TargetVersion }}"
