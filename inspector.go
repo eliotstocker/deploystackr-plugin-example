@@ -5,38 +5,26 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/eliotstocker/deploystackr-plugin-example/pluginapi"
 )
 
-const pluginID = "repo-inspector"
+const (
+	pluginID             = "repo-inspector"
+	immutableRefCacheTTL = 3600
+	headRefCacheTTL      = 60
+	maxCachedFileBytes   = 200 * 1024
+)
 
 var hostCallImpl func(req []byte) []byte
 
-type abiError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
-type guestRequest struct {
-	Op     string          `json:"op"`
-	Params json.RawMessage `json:"params,omitempty"`
-}
-
-type guestResponse struct {
-	OK     bool       `json:"ok"`
-	Result any        `json:"result,omitempty"`
-	Error  *abiError  `json:"error,omitempty"`
-}
-
-type hostRequest struct {
-	Op     string `json:"op"`
-	Params any    `json:"params,omitempty"`
-}
-
-type hostResponse struct {
-	OK     bool            `json:"ok"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  *abiError       `json:"error,omitempty"`
+func refCacheTTL(ref string) int {
+	if ref == "" || ref == "HEAD" {
+		return headRefCacheTTL
+	}
+	return immutableRefCacheTTL
 }
 
 type treeEntry struct {
@@ -64,197 +52,266 @@ type repoReport struct {
 	TopFiles     []fileSummary `json:"top_files"`
 }
 
+type languageStat struct {
+	Language string  `json:"language"`
+	Files    int     `json:"files"`
+	Bytes    int64   `json:"bytes"`
+	Size     string  `json:"size"`
+	Percent  float64 `json:"percent"`
+}
+
+type extensionStat struct {
+	Extension string `json:"extension"`
+	Files     int    `json:"files"`
+	Bytes     int64  `json:"bytes"`
+	Size      string `json:"size"`
+}
+
+type languageStatsReport struct {
+	Service      string          `json:"service"`
+	Ref          string          `json:"ref"`
+	PathPrefix   string          `json:"path_prefix,omitempty"`
+	TotalFiles   int             `json:"total_files"`
+	TotalBytes   int64           `json:"total_bytes"`
+	TotalSize    string          `json:"total_size"`
+	Languages    []languageStat  `json:"languages"`
+	Extensions   []extensionStat `json:"extensions"`
+	LargestFiles []fileSummary   `json:"largest_files"`
+}
+
+func ptr[T any](v T) *T {
+	return &v
+}
+
+func decodeAny(src any, dst any) error {
+	if src == nil {
+		return nil
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dst)
+}
+
 func handleGuestCall(raw []byte) []byte {
-	var req guestRequest
+	var req pluginapi.GuestRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return marshalGuestErr("ERR_BAD_REQUEST", err.Error())
 	}
 
 	switch req.Op {
-	case "manifest":
+	case pluginapi.OpManifest:
 		return marshalGuestOK(buildManifest())
-	case "handshake":
+	case pluginapi.OpHandshake:
 		return marshalGuestOK(map[string]string{"abi_version": "v1"})
-	case "init", "teardown":
+	case pluginapi.OpInit, pluginapi.OpTeardown:
 		return marshalGuestOK(map[string]bool{"ok": true})
-	case "enrich.service":
+	case pluginapi.OpEnrichService:
 		return handleEnrichService(req.Params)
-	case "enrich.versions":
+	case pluginapi.OpEnrichVersions:
 		return handleEnrichVersions(req.Params)
-	case "enrich.diff":
+	case pluginapi.OpEnrichDiff:
 		return handleEnrichDiff(req.Params)
-	case "action":
+	case pluginapi.OpAction:
 		return handleAction(req.Params)
 	default:
 		return marshalGuestErr("ERR_UNKNOWN_OP", fmt.Sprintf("unsupported op %q", req.Op))
 	}
 }
 
-func buildManifest() map[string]any {
-	return map[string]any{
-		"api_version": "deploystackr.plugin/v1",
-		"id":          pluginID,
-		"name":        "Repo Inspector",
-		"version":     "0.1.0",
-		"description": "Inspects context repositories at release tags to surface stack, file counts, dependency counts, and policy files.",
-		"capabilities": map[string]any{
-			"git_read": map[string]any{
-				"repos":          []string{"context", "gitops"},
-				"max_file_bytes": 1048576,
+func buildManifest() pluginapi.Manifest {
+	return pluginapi.Manifest{
+		ApiVersion:  "deploystackr.plugin/v1",
+		ID:          pluginID,
+		Name:        "Repo Inspector",
+		Version:     "0.1.0",
+		Description: ptr("Inspects context repositories at release tags to surface stack, file counts, dependency counts, and policy files."),
+		Capabilities: &pluginapi.Capabilities{
+			GitRead: &pluginapi.GitRead{
+				Repos:        []pluginapi.Repo{pluginapi.RepoContext, pluginapi.RepoGitops},
+				MaxFileBytes: ptr(1048576),
 			},
-			"mcp_tools": true,
+			MCPTools: ptr(true),
 		},
-		"limits": map[string]any{
-			"max_memory_mb":   64,
-			"timeout_seconds": 30,
-			"max_concurrency": 2,
+		Limits: &pluginapi.Limits{
+			MaxMemoryMb:    ptr(64),
+			TimeoutSeconds: ptr(30),
+			MaxConcurrency: ptr(2),
 		},
-		"hooks": []map[string]any{
-			{"event": "service.indexed"},
-			{"event": "versions.loaded"},
-			{"event": "diff.computed"},
+		Hooks: []pluginapi.Hook{
+			{Event: pluginapi.EventServiceIndexed},
+			{Event: pluginapi.EventVersionsLoaded},
+			{Event: pluginapi.EventDiffComputed},
 		},
-		"actions": []map[string]any{
+		Actions: []pluginapi.ActionsAction{
 			{
-				"id":                  "inspect_service",
-				"title":               "Inspect Service Repository",
-				"description":         "Inspect the service context repository at HEAD and refresh repository metadata.",
-				"scope":               "service",
-				"required_permission": "read",
-				"expose_mcp":          true,
+				ID:                 "inspect_service",
+				Title:              "Inspect Service Repository",
+				Description:        ptr("Inspect the service context repository at HEAD and refresh repository metadata."),
+				Scope:              ptr(pluginapi.ScopeService),
+				RequiredPermission: ptr(pluginapi.RequiredPermissionRead),
+				ExposeMCP:          ptr(true),
 			},
 			{
-				"id":                  "inspect_version",
-				"title":               "Inspect Release Version",
-				"description":         "Inspect repository files and dependencies at a specific release tag or ref.",
-				"scope":               "version",
-				"required_permission": "read",
-				"expose_mcp":          true,
+				ID:                 "inspect_version",
+				Title:              "Inspect Release Version",
+				Description:        ptr("Inspect repository files and dependencies at a specific release tag or ref."),
+				Scope:              ptr(pluginapi.ScopeVersion),
+				RequiredPermission: ptr(pluginapi.RequiredPermissionRead),
+				ExposeMCP:          ptr(true),
 			},
-		},
-		"ui": map[string]any{
-			"views": map[string]any{
-				"version-report": map[string]any{
-					"presentation": "modal",
-					"title":        "Repo Inspector — {{service}} {{version}}",
-					"load_action":  "inspect_version",
-					"blocks": []map[string]any{
-						{
-							"kind": "stat_grid",
-							"items": []map[string]any{
-								{"label": "Stack", "bind": "/stack", "tone": "info"},
-								{"label": "Files", "bind": "/file_count"},
-								{"label": "Dependencies", "bind": "/dep_count"},
-								{"label": "Security Policy", "bind": "/security_policy"},
-							},
+			{
+				ID:                 "language_stats",
+				Title:              "Repository Language & File Stats",
+				Description:        ptr("Return per-language and per-extension file counts, byte totals, percentages, and largest files for a service repository at HEAD or a specific release tag."),
+				Scope:              ptr(pluginapi.ScopeService),
+				RequiredPermission: ptr(pluginapi.RequiredPermissionRead),
+				ExposeMCP:          ptr(true),
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"version": map[string]any{
+							"type":        "string",
+							"description": "Optional release tag or commit ref to inspect (defaults to HEAD).",
 						},
-						{
-							"kind": "kv_list",
-							"items": []map[string]any{
-								{"label": "Inspected Ref", "bind": "/ref"},
-								{"label": "Manifests / Lockfiles", "bind": "/lockfiles"},
-								{"label": "Documentation", "bind": "/readme_status"},
-							},
+						"path_prefix": map[string]any{
+							"type":        "string",
+							"description": "Optional repository path prefix filter (e.g. 'pkg/' or 'web/').",
 						},
-						{
-							"kind": "heading",
-							"title": "Sample Repository Files",
-						},
-						{
-							"kind": "table",
-							"bind": "/top_files",
-							"columns": []map[string]any{
-								{"header": "Path", "bind": "/path"},
-								{"header": "Type", "bind": "/type", "render": "badge", "align": "center", "width": "90px"},
-								{"header": "Size", "bind": "/size", "align": "right", "width": "100px"},
-							},
-						},
-					},
-				},
-				"version-files-drawer": map[string]any{
-					"presentation": "drawer",
-					"title":        "Repository Files — {{version}}",
-					"load_action":  "inspect_version",
-					"blocks": []map[string]any{
-						{
-							"kind": "stat_grid",
-							"items": []map[string]any{
-								{"label": "Files", "bind": "/file_count"},
-								{"label": "Dependencies", "bind": "/dep_count"},
-								{"label": "Stack", "bind": "/stack"},
-							},
-						},
-						{
-							"kind": "table",
-							"bind": "/top_files",
-							"columns": []map[string]any{
-								{"header": "Path", "bind": "/path"},
-								{"header": "Size", "bind": "/size", "align": "right", "width": "96px"},
-							},
+						"top_n": map[string]any{
+							"type":        "integer",
+							"description": "Number of largest files to include (1-50, default 10).",
+							"minimum":     1,
+							"maximum":     50,
 						},
 					},
 				},
 			},
-			"slots": []map[string]any{
+		},
+		UI: &pluginapi.UI{
+			Views: map[string]pluginapi.UIView{
+				"version-report": {
+					Presentation: pluginapi.PresentationModal,
+					Title:        "Repo Inspector — {{service}} {{version}}",
+					LoadAction:   ptr("inspect_version"),
+					Blocks: []pluginapi.UIBlock{
+						{
+							Kind: pluginapi.KindStatGrid,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Stack", Bind: ptr("/stack"), Tone: ptr("info")},
+								{Label: "Files", Bind: ptr("/file_count")},
+								{Label: "Dependencies", Bind: ptr("/dep_count")},
+								{Label: "Security Policy", Bind: ptr("/security_policy")},
+							},
+						},
+						{
+							Kind: pluginapi.KindKvList,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Inspected Ref", Bind: ptr("/ref")},
+								{Label: "Manifests / Lockfiles", Bind: ptr("/lockfiles")},
+								{Label: "Documentation", Bind: ptr("/readme_status")},
+							},
+						},
+						{
+							Kind:  pluginapi.KindHeading,
+							Title: ptr("Sample Repository Files"),
+						},
+						{
+							Kind: pluginapi.KindTable,
+							Bind: ptr("/top_files"),
+							Columns: []pluginapi.UITableColumn{
+								{Header: "Path", Bind: ptr("/path")},
+								{Header: "Type", Bind: ptr("/type"), Render: ptr(pluginapi.RenderBadge), Align: ptr(pluginapi.AlignCenter), Width: ptr("90px")},
+								{Header: "Size", Bind: ptr("/size"), Align: ptr(pluginapi.AlignRight), Width: ptr("100px")},
+							},
+						},
+					},
+				},
+				"version-files-drawer": {
+					Presentation: pluginapi.PresentationDrawer,
+					Title:        "Repository Files — {{version}}",
+					LoadAction:   ptr("inspect_version"),
+					Blocks: []pluginapi.UIBlock{
+						{
+							Kind: pluginapi.KindStatGrid,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Files", Bind: ptr("/file_count")},
+								{Label: "Dependencies", Bind: ptr("/dep_count")},
+								{Label: "Stack", Bind: ptr("/stack")},
+							},
+						},
+						{
+							Kind: pluginapi.KindTable,
+							Bind: ptr("/top_files"),
+							Columns: []pluginapi.UITableColumn{
+								{Header: "Path", Bind: ptr("/path")},
+								{Header: "Size", Bind: ptr("/size"), Align: ptr(pluginapi.AlignRight), Width: ptr("96px")},
+							},
+						},
+					},
+				},
+			},
+			Slots: []pluginapi.UISlot{
 				{
-					"id":     "stack-col",
-					"slot":   "overview.table.column",
-					"header": "Stack",
-					"width":  "110px",
-					"align":  "center",
-					"bind":   "/stack",
-					"empty":  "—",
-					"render": "badge",
-					"tone":   "info",
+					ID:     "stack-col",
+					Slot:   pluginapi.SlotOverviewTableColumn,
+					Header: ptr("Stack"),
+					Width:  ptr("110px"),
+					Align:  ptr(pluginapi.UISlotAlignCenter),
+					Bind:   ptr("/stack"),
+					Empty:  ptr("—"),
+					Render: ptr(pluginapi.UISlotRenderBadge),
+					Tone:   ptr("info"),
 				},
 				{
-					"id":    "inspect-btn",
-					"slot":  "service.header.action",
-					"label": "Inspect Repo",
-					"icon":  "package",
-					"on_click": map[string]any{
-						"invoke_action": "inspect_service",
+					ID:    "inspect-btn",
+					Slot:  pluginapi.SlotServiceHeaderAction,
+					Label: ptr("Inspect Repo"),
+					Icon:  ptr("package"),
+					OnClick: &pluginapi.UIActionTrigger{
+						InvokeAction: ptr("inspect_service"),
 					},
 				},
 				{
-					"id":     "stack-pill",
-					"slot":   "service.meta.pill",
-					"label":  "Stack",
-					"bind":   "/stack",
-					"render": "badge",
-					"tone":   "info",
+					ID:     "stack-pill",
+					Slot:   pluginapi.SlotServiceMetaPill,
+					Label:  ptr("Stack"),
+					Bind:   ptr("/stack"),
+					Render: ptr(pluginapi.UISlotRenderBadge),
+					Tone:   ptr("info"),
 				},
 				{
-					"id":       "repo-snapshot",
-					"slot":     "service.section",
-					"title":    "Repository Snapshot",
-					"position": "after_environments",
-					"blocks": []map[string]any{
+					ID:       "repo-snapshot",
+					Slot:     pluginapi.SlotServiceSection,
+					Title:    ptr("Repository Snapshot"),
+					Position: ptr(pluginapi.PositionAfterEnvironments),
+					Blocks: []pluginapi.UIBlock{
 						{
-							"kind": "stat_grid",
-							"items": []map[string]any{
-								{"label": "Primary Stack", "bind": "/stack", "tone": "info"},
-								{"label": "Tracked Files", "bind": "/file_count"},
-								{"label": "Dependencies", "bind": "/dep_count"},
-								{"label": "SECURITY.md", "bind": "/security_policy"},
+							Kind: pluginapi.KindStatGrid,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Primary Stack", Bind: ptr("/stack"), Tone: ptr("info")},
+								{Label: "Tracked Files", Bind: ptr("/file_count")},
+								{Label: "Dependencies", Bind: ptr("/dep_count")},
+								{Label: "SECURITY.md", Bind: ptr("/security_policy")},
 							},
 						},
 						{
-							"kind": "kv_list",
-							"items": []map[string]any{
-								{"label": "Inspected Ref", "bind": "/ref"},
-								{"label": "Manifests", "bind": "/lockfiles"},
-								{"label": "README", "bind": "/readme_status"},
+							Kind: pluginapi.KindKvList,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Inspected Ref", Bind: ptr("/ref")},
+								{Label: "Manifests", Bind: ptr("/lockfiles")},
+								{Label: "README", Bind: ptr("/readme_status")},
 							},
 						},
 						{
-							"kind": "action_bar",
-							"actions": []map[string]any{
+							Kind: pluginapi.KindActionBar,
+							Actions: []pluginapi.Action{
 								{
-									"label": "Re-scan Repository",
-									"tone":  "info",
-									"on_click": map[string]any{
-										"invoke_action": "inspect_service",
+									Label: "Re-scan Repository",
+									Tone:  ptr("info"),
+									OnClick: &pluginapi.UIActionTrigger{
+										InvokeAction: ptr("inspect_service"),
 									},
 								},
 							},
@@ -262,87 +319,87 @@ func buildManifest() map[string]any {
 					},
 				},
 				{
-					"id":       "env-files-badge",
-					"slot":     "environment.card.badge",
-					"template": "{{/file_count}} files",
-					"empty":    "",
-					"render":   "badge",
-					"tone":     "info",
-					"rules": []map[string]any{
+					ID:       "env-files-badge",
+					Slot:     pluginapi.SlotEnvironmentCardBadge,
+					Template: ptr("{{/file_count}} files"),
+					Empty:    ptr(""),
+					Render:   ptr(pluginapi.UISlotRenderBadge),
+					Tone:     ptr("info"),
+					Rules: []pluginapi.UIRule{
 						{
-							"when": map[string]any{"ptr": "/has_security", "eq": true},
-							"tone": "success",
-							"style": map[string]string{
+							When: pluginapi.UICondition{Ptr: "/has_security", Eq: true},
+							Tone: ptr(pluginapi.ToneSuccess),
+							Style: map[string]string{
 								"letterSpacing": "0.01em",
 							},
 						},
 					},
-					"on_click": map[string]any{
-						"open_view": "version-report",
+					OnClick: &pluginapi.UIActionTrigger{
+						OpenView: ptr("version-report"),
 					},
 				},
 				{
-					"id":    "env-menu-report",
-					"slot":  "environment.card.menu",
-					"label": "Repo Inspector Report",
-					"icon":  "package",
-					"on_click": map[string]any{
-						"open_view": "version-report",
+					ID:    "env-menu-report",
+					Slot:  pluginapi.SlotEnvironmentCardMenu,
+					Label: ptr("Repo Inspector Report"),
+					Icon:  ptr("package"),
+					OnClick: &pluginapi.UIActionTrigger{
+						OpenView: ptr("version-report"),
 					},
 				},
 				{
-					"id":       "ver-stats-col",
-					"slot":     "releases.table.column",
-					"header":   "Repo",
-					"align":    "center",
-					"width":    "115px",
-					"template": "{{/file_count}}f · {{/dep_count}}d",
-					"empty":    "—",
-					"render":   "badge",
-					"tone":     "neutral",
-					"rules": []map[string]any{
+					ID:       "ver-stats-col",
+					Slot:     pluginapi.SlotReleasesTableColumn,
+					Header:   ptr("Repo"),
+					Align:    ptr(pluginapi.UISlotAlignCenter),
+					Width:    ptr("115px"),
+					Template: ptr("{{/file_count}}f · {{/dep_count}}d"),
+					Empty:    ptr("—"),
+					Render:   ptr(pluginapi.UISlotRenderBadge),
+					Tone:     ptr("neutral"),
+					Rules: []pluginapi.UIRule{
 						{
-							"when": map[string]any{"ptr": "/has_security", "eq": true},
-							"tone": "success",
-							"style": map[string]string{
+							When: pluginapi.UICondition{Ptr: "/has_security", Eq: true},
+							Tone: ptr(pluginapi.ToneSuccess),
+							Style: map[string]string{
 								"fontWeight": "700",
 							},
 						},
 					},
-					"on_click": map[string]any{
-						"open_view": "version-report",
+					OnClick: &pluginapi.UIActionTrigger{
+						OpenView: ptr("version-report"),
 					},
 				},
 				{
-					"id":    "row-menu-modal",
-					"slot":  "releases.row.menu",
-					"label": "Repo Report",
-					"icon":  "package",
-					"on_click": map[string]any{
-						"open_view": "version-report",
+					ID:    "row-menu-modal",
+					Slot:  pluginapi.SlotReleasesRowMenu,
+					Label: ptr("Repo Report"),
+					Icon:  ptr("package"),
+					OnClick: &pluginapi.UIActionTrigger{
+						OpenView: ptr("version-report"),
 					},
 				},
 				{
-					"id":    "row-menu-drawer",
-					"slot":  "releases.row.menu",
-					"label": "Inspect Files",
-					"icon":  "activity",
-					"on_click": map[string]any{
-						"open_view": "version-files-drawer",
+					ID:    "row-menu-drawer",
+					Slot:  pluginapi.SlotReleasesRowMenu,
+					Label: ptr("Inspect Files"),
+					Icon:  ptr("activity"),
+					OnClick: &pluginapi.UIActionTrigger{
+						OpenView: ptr("version-files-drawer"),
 					},
 				},
 				{
-					"id":    "diff-summary",
-					"slot":  "diff.panel",
-					"title": "Repo Inspector Diff Summary",
-					"blocks": []map[string]any{
+					ID:    "diff-summary",
+					Slot:  pluginapi.SlotDiffPanel,
+					Title: ptr("Repo Inspector Diff Summary"),
+					Blocks: []pluginapi.UIBlock{
 						{
-							"kind": "kv_list",
-							"items": []map[string]any{
-								{"label": "Commits Included", "bind": "/commit_count"},
-								{"label": "Referenced PRs", "bind": "/pr_count"},
-								{"label": "Unique Authors", "bind": "/author_count"},
-								{"label": "Direction", "bind": "/direction", "render": "badge"},
+							Kind: pluginapi.KindKvList,
+							Items: []pluginapi.UIBlockItem{
+								{Label: "Commits Included", Bind: ptr("/commit_count")},
+								{Label: "Referenced PRs", Bind: ptr("/pr_count")},
+								{Label: "Unique Authors", Bind: ptr("/author_count")},
+								{Label: "Direction", Bind: ptr("/direction"), Render: ptr(pluginapi.UIBlockItemRenderBadge)},
 							},
 						},
 					},
@@ -352,14 +409,14 @@ func buildManifest() map[string]any {
 	}
 }
 
-func handleEnrichService(raw json.RawMessage) []byte {
+func handleEnrichService(rawParams any) []byte {
 	var p struct {
 		Service struct {
 			Service      string         `json:"service"`
 			Environments map[string]any `json:"environments"`
 		} `json:"service"`
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeAny(rawParams, &p); err != nil {
 		return marshalGuestErr("ERR_BAD_REQUEST", err.Error())
 	}
 	svc := p.Service.Service
@@ -367,7 +424,7 @@ func handleEnrichService(raw json.RawMessage) []byte {
 		return marshalGuestErr("ERR_BAD_REQUEST", "missing service name")
 	}
 
-	emitEvent("progress", "service", svc, "", "", map[string]any{
+	emitEvent(pluginapi.EventEnvelopeKindProgress, pluginapi.TargetKindService, svc, "", "", map[string]any{
 		"percent": 20,
 		"message": "Inspecting context repository at HEAD...",
 	})
@@ -382,13 +439,13 @@ func handleEnrichService(raw json.RawMessage) []byte {
 		envsOut[envName] = report
 	}
 
-	return marshalGuestOK(map[string]any{
-		"service":      report,
-		"environments": envsOut,
+	return marshalGuestOK(pluginapi.EnrichServiceResult{
+		Service:      report,
+		Environments: envsOut,
 	})
 }
 
-func handleEnrichVersions(raw json.RawMessage) []byte {
+func handleEnrichVersions(rawParams any) []byte {
 	var p struct {
 		Service struct {
 			Service string `json:"service"`
@@ -397,7 +454,7 @@ func handleEnrichVersions(raw json.RawMessage) []byte {
 			Version string `json:"version"`
 		} `json:"versions"`
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeAny(rawParams, &p); err != nil {
 		return marshalGuestErr("ERR_BAD_REQUEST", err.Error())
 	}
 	svc := p.Service.Service
@@ -417,7 +474,7 @@ func handleEnrichVersions(raw json.RawMessage) []byte {
 			continue
 		}
 		pct := ((i + 1) * 100) / limit
-		emitEvent("progress", "service", svc, "", "", map[string]any{
+		emitEvent(pluginapi.EventEnvelopeKindProgress, pluginapi.TargetKindService, svc, "", "", map[string]any{
 			"percent": pct,
 			"message": fmt.Sprintf("Inspecting %s (%d/%d)...", ver, i+1, limit),
 		})
@@ -427,15 +484,15 @@ func handleEnrichVersions(raw json.RawMessage) []byte {
 			continue
 		}
 		results[ver] = report
-		emitEvent("enrichment", "version", svc, "", ver, report)
+		emitEvent(pluginapi.EventEnvelopeKindEnrichment, pluginapi.TargetKindVersion, svc, "", ver, report)
 	}
 
-	return marshalGuestOK(map[string]any{
-		"versions": results,
+	return marshalGuestOK(pluginapi.EnrichVersionsResult{
+		Versions: results,
 	})
 }
 
-func handleEnrichDiff(raw json.RawMessage) []byte {
+func handleEnrichDiff(rawParams any) []byte {
 	var p struct {
 		Service string `json:"service"`
 		Diff    struct {
@@ -448,7 +505,7 @@ func handleEnrichDiff(raw json.RawMessage) []byte {
 			} `json:"commits"`
 		} `json:"diff"`
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeAny(rawParams, &p); err != nil {
 		return marshalGuestErr("ERR_BAD_REQUEST", err.Error())
 	}
 
@@ -467,8 +524,8 @@ func handleEnrichDiff(raw json.RawMessage) []byte {
 		direction = "Rollback"
 	}
 
-	return marshalGuestOK(map[string]any{
-		"data": map[string]any{
+	return marshalGuestOK(pluginapi.EnrichDiffResult{
+		Data: map[string]any{
 			"commit_count": len(p.Diff.Commits),
 			"pr_count":     len(prs),
 			"author_count": len(authors),
@@ -477,14 +534,15 @@ func handleEnrichDiff(raw json.RawMessage) []byte {
 	})
 }
 
-func handleAction(raw json.RawMessage) []byte {
+func handleAction(rawParams any) []byte {
 	var p struct {
-		Action      string `json:"action"`
-		Service     string `json:"service"`
-		Environment string `json:"environment"`
-		Version     string `json:"version"`
+		Action      string          `json:"action"`
+		Service     string          `json:"service"`
+		Environment string          `json:"environment"`
+		Version     string          `json:"version"`
+		Input       json.RawMessage `json:"input,omitempty"`
 	}
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := decodeAny(rawParams, &p); err != nil {
 		return marshalGuestErr("ERR_BAD_REQUEST", err.Error())
 	}
 	if p.Service == "" {
@@ -496,7 +554,33 @@ func handleAction(raw json.RawMessage) []byte {
 		ref = "HEAD"
 	}
 
-	emitEvent("progress", "service", p.Service, p.Environment, p.Version, map[string]any{
+	if p.Action == "language_stats" {
+		var input struct {
+			Version    string `json:"version"`
+			PathPrefix string `json:"path_prefix"`
+			TopN       int    `json:"top_n"`
+		}
+		if len(p.Input) > 0 {
+			_ = json.Unmarshal(p.Input, &input)
+		}
+		if ref == "HEAD" && strings.TrimSpace(input.Version) != "" && input.Version != "unknown" {
+			ref = strings.TrimSpace(input.Version)
+		}
+		stats, err := computeLanguageStats(p.Service, ref, input.PathPrefix, input.TopN)
+		if err != nil {
+			return marshalGuestErr("ERR_GIT", err.Error())
+		}
+		return marshalGuestOK(pluginapi.ActionResult{
+			Result: stats,
+		})
+	}
+
+	if p.Action == "inspect_service" || ref == "HEAD" {
+		cacheDelete("repo:" + p.Service + "@HEAD")
+		cacheDelete("tree:" + p.Service + "@HEAD")
+	}
+
+	emitEvent(pluginapi.EventEnvelopeKindProgress, pluginapi.TargetKindService, p.Service, p.Environment, p.Version, map[string]any{
 		"percent": 30,
 		"message": fmt.Sprintf("Scanning %s at %s...", p.Service, ref),
 	})
@@ -506,30 +590,49 @@ func handleAction(raw json.RawMessage) []byte {
 		return marshalGuestErr("ERR_GIT", err.Error())
 	}
 
-	entityKind := "service"
+	entityKind := pluginapi.EntityKindService
 	entityKey := p.Service
 	if p.Action == "inspect_version" && p.Version != "" && p.Version != "unknown" {
 		if p.Environment != "" {
-			entityKind = "environment"
+			entityKind = pluginapi.EntityKindEnvironment
 			entityKey = p.Service + "/" + p.Environment
 		} else {
-			entityKind = "version"
+			entityKind = pluginapi.EntityKindVersion
 			entityKey = p.Service + "@" + p.Version
 		}
 	}
 
-	return marshalGuestOK(map[string]any{
-		"result": report,
-		"enrichment": map[string]any{
-			"entity_kind": entityKind,
-			"entity_key":  entityKey,
-			"data":        report,
+	return marshalGuestOK(pluginapi.ActionResult{
+		Result: report,
+		Enrichment: &pluginapi.Enrichment{
+			EntityKind: entityKind,
+			EntityKey:  entityKey,
+			Data:       report,
 		},
 	})
 }
 
-func inspectContextRepo(service, ref string) (*repoReport, error) {
-	treeResp, err := callHost("git.list_tree", map[string]any{
+type contextTreeData struct {
+	Ref     string      `json:"ref"`
+	Entries []treeEntry `json:"entries"`
+}
+
+type cachedFile struct {
+	Found   bool   `json:"found"`
+	Content string `json:"content,omitempty"`
+}
+
+func listContextTree(service, ref string) (*contextTreeData, error) {
+	if ref == "" {
+		ref = "HEAD"
+	}
+	cacheKey := "tree:" + service + "@" + ref
+	var cached contextTreeData
+	if cacheGet(cacheKey, &cached) {
+		return &cached, nil
+	}
+
+	treeResp, err := callHost(pluginapi.HostRequestOpGitListTree, map[string]any{
 		"scope":       "context",
 		"service":     service,
 		"ref":         ref,
@@ -538,11 +641,215 @@ func inspectContextRepo(service, ref string) (*repoReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	var treeData struct {
-		Ref     string      `json:"ref"`
-		Entries []treeEntry `json:"entries"`
+	var treeData contextTreeData
+	if err := decodeAny(treeResp, &treeData); err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(treeResp, &treeData); err != nil {
+	cacheSet(cacheKey, &treeData, refCacheTTL(ref))
+	if treeData.Ref != "" && treeData.Ref != ref {
+		cacheSet("tree:"+service+"@"+treeData.Ref, &treeData, immutableRefCacheTTL)
+	}
+	return &treeData, nil
+}
+
+func computeLanguageStats(service, ref, pathPrefix string, topN int) (*languageStatsReport, error) {
+	if ref == "" {
+		ref = "HEAD"
+	}
+	if topN <= 0 {
+		topN = 10
+	}
+	if topN > 50 {
+		topN = 50
+	}
+	prefix := strings.TrimPrefix(strings.TrimSpace(pathPrefix), "/")
+
+	cacheKey := "langstats:" + service + "@" + ref + ":" + prefix + ":" + strconv.Itoa(topN)
+	var cached languageStatsReport
+	if cacheGet(cacheKey, &cached) {
+		return &cached, nil
+	}
+
+	treeData, err := listContextTree(service, ref)
+	if err != nil {
+		return nil, err
+	}
+
+	langTotals := make(map[string]*languageStat)
+	extTotals := make(map[string]*extensionStat)
+	var files []treeEntry
+	var totalBytes int64
+
+	for _, e := range treeData.Entries {
+		if e.Type != "blob" {
+			continue
+		}
+		if prefix != "" && !strings.HasPrefix(e.Path, prefix) {
+			continue
+		}
+		files = append(files, e)
+		totalBytes += e.Size
+
+		lang := detectLanguage(e.Path)
+		ls, ok := langTotals[lang]
+		if !ok {
+			ls = &languageStat{Language: lang}
+			langTotals[lang] = ls
+		}
+		ls.Files++
+		ls.Bytes += e.Size
+
+		ext := strings.ToLower(path.Ext(e.Path))
+		if ext == "" {
+			ext = "(none)"
+		}
+		es, ok := extTotals[ext]
+		if !ok {
+			es = &extensionStat{Extension: ext}
+			extTotals[ext] = es
+		}
+		es.Files++
+		es.Bytes += e.Size
+	}
+
+	langs := make([]languageStat, 0, len(langTotals))
+	for _, ls := range langTotals {
+		ls.Size = formatBytes(ls.Bytes)
+		if totalBytes > 0 {
+			ls.Percent = float64(int((float64(ls.Bytes)*1000/float64(totalBytes))+0.5)) / 10
+		}
+		langs = append(langs, *ls)
+	}
+	sort.Slice(langs, func(i, j int) bool {
+		if langs[i].Bytes == langs[j].Bytes {
+			return langs[i].Language < langs[j].Language
+		}
+		return langs[i].Bytes > langs[j].Bytes
+	})
+
+	exts := make([]extensionStat, 0, len(extTotals))
+	for _, es := range extTotals {
+		es.Size = formatBytes(es.Bytes)
+		exts = append(exts, *es)
+	}
+	sort.Slice(exts, func(i, j int) bool {
+		if exts[i].Bytes == exts[j].Bytes {
+			return exts[i].Extension < exts[j].Extension
+		}
+		return exts[i].Bytes > exts[j].Bytes
+	})
+
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Size == files[j].Size {
+			return files[i].Path < files[j].Path
+		}
+		return files[i].Size > files[j].Size
+	})
+	limit := len(files)
+	if limit > topN {
+		limit = topN
+	}
+	largest := make([]fileSummary, 0, limit)
+	for i := 0; i < limit; i++ {
+		largest = append(largest, fileSummary{
+			Path: files[i].Path,
+			Type: strings.TrimPrefix(path.Ext(files[i].Path), "."),
+			Size: formatBytes(files[i].Size),
+		})
+	}
+
+	resolvedRef := treeData.Ref
+	if resolvedRef == "" {
+		resolvedRef = ref
+	}
+
+	out := &languageStatsReport{
+		Service:      service,
+		Ref:          resolvedRef,
+		PathPrefix:   prefix,
+		TotalFiles:   len(files),
+		TotalBytes:   totalBytes,
+		TotalSize:    formatBytes(totalBytes),
+		Languages:    langs,
+		Extensions:   exts,
+		LargestFiles: largest,
+	}
+	cacheSet(cacheKey, out, refCacheTTL(ref))
+	return out, nil
+}
+
+func detectLanguage(filePath string) string {
+	base := strings.ToLower(path.Base(filePath))
+	switch base {
+	case "dockerfile":
+		return "Docker"
+	case "makefile":
+		return "Makefile"
+	case "go.mod", "go.sum":
+		return "Go Module"
+	case "cargo.toml":
+		return "TOML"
+	}
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".go":
+		return "Go"
+	case ".ts", ".tsx":
+		return "TypeScript"
+	case ".svelte":
+		return "Svelte"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "JavaScript"
+	case ".css", ".scss":
+		return "CSS"
+	case ".html":
+		return "HTML"
+	case ".json":
+		return "JSON"
+	case ".yaml", ".yml":
+		return "YAML"
+	case ".md":
+		return "Markdown"
+	case ".sh", ".bash", ".zsh":
+		return "Shell"
+	case ".rs":
+		return "Rust"
+	case ".py":
+		return "Python"
+	case ".java":
+		return "Java"
+	case ".kt":
+		return "Kotlin"
+	case ".rb":
+		return "Ruby"
+	case ".sql":
+		return "SQL"
+	case ".tf", ".hcl":
+		return "Terraform"
+	case ".toml":
+		return "TOML"
+	case ".xml":
+		return "XML"
+	case ".svg":
+		return "SVG"
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		return "Image"
+	default:
+		return "Other"
+	}
+}
+
+func inspectContextRepo(service, ref string) (*repoReport, error) {
+	if ref == "" {
+		ref = "HEAD"
+	}
+	cacheKey := "repo:" + service + "@" + ref
+	var cached repoReport
+	if cacheGet(cacheKey, &cached) {
+		return &cached, nil
+	}
+
+	treeData, err := listContextTree(service, ref)
+	if err != nil {
 		return nil, err
 	}
 
@@ -632,7 +939,7 @@ func inspectContextRepo(service, ref string) (*repoReport, error) {
 		lockText = strings.Join(lockfiles, ", ")
 	}
 
-	return &repoReport{
+	report := &repoReport{
 		Ref:          treeData.Ref,
 		Stack:        stack,
 		FileCount:    len(files),
@@ -643,25 +950,38 @@ func inspectContextRepo(service, ref string) (*repoReport, error) {
 		ReadmeText:   readmeText,
 		Lockfiles:    lockText,
 		TopFiles:     topFiles,
-	}, nil
+	}
+	cacheSet(cacheKey, report, refCacheTTL(ref))
+	return report, nil
 }
 
 func readContextFile(service, ref, filePath string) (string, bool) {
-	raw, err := callHost("git.read_file", map[string]any{
+	cacheKey := "file:" + service + "@" + ref + ":" + filePath
+	var cached cachedFile
+	if cacheGet(cacheKey, &cached) {
+		return cached.Content, cached.Found
+	}
+
+	raw, err := callHost(pluginapi.HostRequestOpGitReadFile, map[string]any{
 		"scope":   "context",
 		"service": service,
 		"ref":     ref,
 		"path":    filePath,
 	})
 	if err != nil {
+		cacheSet(cacheKey, cachedFile{Found: false}, refCacheTTL(ref))
 		return "", false
 	}
 	var res struct {
 		Encoding string `json:"encoding"`
 		Content  string `json:"content"`
 	}
-	if err := json.Unmarshal(raw, &res); err != nil || res.Encoding != "utf8" {
+	if err := decodeAny(raw, &res); err != nil || res.Encoding != "utf8" {
+		cacheSet(cacheKey, cachedFile{Found: false}, refCacheTTL(ref))
 		return "", false
+	}
+	if len(res.Content) <= maxCachedFileBytes {
+		cacheSet(cacheKey, cachedFile{Found: true, Content: res.Content}, refCacheTTL(ref))
 	}
 	return res.Content, true
 }
@@ -739,20 +1059,20 @@ func formatBytes(n int64) string {
 	return fmt.Sprintf("%.1f MB", float64(n)/(1024.0*1024.0))
 }
 
-func callHost(op string, params any) (json.RawMessage, error) {
+func callHost(op pluginapi.HostRequestOp, params any) (any, error) {
 	if hostCallImpl == nil {
 		return nil, fmt.Errorf("host_call not initialized")
 	}
-	reqBytes, err := json.Marshal(hostRequest{Op: op, Params: params})
+	reqBytes, err := json.Marshal(pluginapi.HostRequest{Op: op, Params: params})
 	if err != nil {
 		return nil, err
 	}
 	respBytes := hostCallImpl(reqBytes)
-	var resp hostResponse
+	var resp pluginapi.HostResponse
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
 		return nil, err
 	}
-	if !resp.OK {
+	if !resp.Ok {
 		if resp.Error != nil {
 			return nil, fmt.Errorf("%s: %s", resp.Error.Code, resp.Error.Message)
 		}
@@ -761,21 +1081,48 @@ func callHost(op string, params any) (json.RawMessage, error) {
 	return resp.Result, nil
 }
 
-func emitEvent(kind, targetKind, service, env, version string, payload any) {
-	_, _ = callHost("event.emit", map[string]any{
+func cacheGet(key string, dst any) bool {
+	raw, err := callHost(pluginapi.HostRequestOpCacheGet, pluginapi.CacheGetParams{Key: key})
+	if err != nil {
+		return false
+	}
+	var res pluginapi.CacheGetResult
+	if err := decodeAny(raw, &res); err != nil || !res.Hit {
+		return false
+	}
+	return decodeAny(res.Value, dst) == nil
+}
+
+func cacheSet(key string, val any, ttlSeconds int) {
+	params := pluginapi.CacheSetParams{
+		Key:   key,
+		Value: val,
+	}
+	if ttlSeconds > 0 {
+		params.TtlSeconds = ptr(ttlSeconds)
+	}
+	_, _ = callHost(pluginapi.HostRequestOpCacheSet, params)
+}
+
+func cacheDelete(key string) {
+	_, _ = callHost(pluginapi.HostRequestOpCacheDelete, pluginapi.CacheDeleteParams{Key: key})
+}
+
+func emitEvent(kind pluginapi.EventEnvelopeKind, targetKind pluginapi.TargetKind, service, env, version string, payload any) {
+	_, _ = callHost(pluginapi.HostRequestOpEventEmit, map[string]any{
 		"kind": kind,
-		"target": map[string]any{
-			"kind":        targetKind,
-			"service":     service,
-			"environment": env,
-			"version":     version,
+		"target": pluginapi.Target{
+			Kind:        ptr(targetKind),
+			Service:     ptr(service),
+			Environment: ptr(env),
+			Version:     ptr(version),
 		},
 		"payload": payload,
 	})
 }
 
 func marshalGuestOK(v any) []byte {
-	b, err := json.Marshal(guestResponse{OK: true, Result: v})
+	b, err := json.Marshal(pluginapi.GuestResponse{Ok: true, Result: v})
 	if err != nil {
 		return marshalGuestErr("ERR_INTERNAL", err.Error())
 	}
@@ -783,9 +1130,9 @@ func marshalGuestOK(v any) []byte {
 }
 
 func marshalGuestErr(code, msg string) []byte {
-	b, _ := json.Marshal(guestResponse{
-		OK:    false,
-		Error: &abiError{Code: code, Message: msg},
+	b, _ := json.Marshal(pluginapi.GuestResponse{
+		Ok:    false,
+		Error: &pluginapi.ABIError{Code: code, Message: msg},
 	})
 	return b
 }

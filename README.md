@@ -4,8 +4,10 @@ A lightweight **Repo Inspector** WebAssembly plugin for [DeployStackr](https://g
 
 ## What It Demonstrates
 
+- **Schema-generated Go types** (`pluginapi/types.gen.go`): generated via `make generate` (`go-jsonschema`) directly from DeployStackr's [`manifest.schema.json`](../deploystackr/schemas/plugin/v1/manifest.schema.json) and [`protocol.schema.json`](../deploystackr/schemas/plugin/v1/protocol.schema.json) with zero runtime dependencies in `go.mod`.
 - **Zero-SDK `deploystackr_v1` ABI** (`abi_wasm.go`) exporting `ds_alloc`, `ds_dealloc`, and `ds_call`, importing `host_call` and `host_read_response`.
 - **Read-only Git context inspection** (`git.list_tree` + `git.read_file`) across real GitHub repositories at release tags (`eliotstocker/deploystackr` and `eliotstocker/VibeStackR`), detecting language stack, file counts, dependency counts (`go.mod` / `package.json`), and `README.md` / `SECURITY.md`.
+- **Host-backed in-memory caching** (`cache.get`, `cache.set`, `cache.delete`) for repository trees, files (including negative lookups), and reports across Wasm runs, with explicit `HEAD` invalidation on manual rescans.
 - **Live SSE progress & streaming enrichments** via `event.emit`.
 - **Declarative UI slots & views**:
   - `overview.table.column` (`Stack`)
@@ -14,7 +16,7 @@ A lightweight **Repo Inspector** WebAssembly plugin for [DeployStackr](https://g
   - `releases.table.column` (`Repo` pill with conditional rules + semi-custom `style`)
   - `releases.row.menu` (`Repo Report` modal & `Inspect Files` inline drawer)
   - `diff.panel` (`Repo Inspector Diff Summary`)
-- **Opt-in MCP actions:** `plugin_repo-inspector_inspect_service` and `plugin_repo-inspector_inspect_version`.
+- **Opt-in MCP actions:** `plugin_repo-inspector_inspect_service`, `plugin_repo-inspector_inspect_version`, and `plugin_repo-inspector_language_stats` (returns per-language & per-extension file/byte breakdowns and largest files).
 
 ---
 
