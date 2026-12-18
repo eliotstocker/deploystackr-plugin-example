@@ -14,14 +14,6 @@ plugins:
     max_memory_mb: 64
     timeout_seconds: 30
     max_concurrency: 2
-  installed:
-    repo-inspector:
-      enabled: true
-      capabilities:
-        git_read:
-          repos: ["context", "gitops"]
-          max_file_bytes: 1048576
-        mcp_tools: true
 
 environment_priority:
   - production

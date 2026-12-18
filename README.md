@@ -54,15 +54,18 @@ plugins:
       url: "https://github.com/eliotstocker/deploystackr-plugin-example/releases/download/{{ .version }}/repo-inspector.wasm"
 ```
 
-And grant `git_read` / `mcp_tools` in your DeployStackr `config.yaml`:
+And grant optional overrides / `http_egress` / plugin `config` directly inside `values.yaml` if needed — read-only capabilities (`git_read`, `upstream_read`, `mcp_tools`) are auto-granted from the plugin manifest with zero `config.yaml` boilerplate:
 
 ```yaml
+# Optional: narrow auto-granted capabilities or add plugin config inline in values.yaml
 plugins:
+  enabled: true
   installed:
     repo-inspector:
-      enabled: true
-      capabilities:
-        git_read:
-          repos: ["context", "gitops"]
-        mcp_tools: true
+      version: "v0.1.0"
+      url: "https://github.com/eliotstocker/deploystackr-plugin-example/releases/download/{{ .version }}/repo-inspector.wasm"
+      # capabilities:
+      #   git_read:
+      #     repos: ["context"]
+      #   mcp_tools: true
 ```
